@@ -58,12 +58,12 @@ from session_manager import SessionManager
 from svm_recognizer import SVMFaceClassifier
 
 SVM_CONFIDENCE_THRESHOLD = float(
-    os.getenv("SVM_CONFIDENCE_THRESHOLD", "0.70")
+    os.getenv("SVM_CONFIDENCE_THRESHOLD", "0.85")
 )
 # InsightFace cosine-similarity threshold for open-set identity rejection.
 # Calibrate this value with genuine and unregistered faces before production use.
 FACE_MATCH_THRESHOLD = float(
-    os.getenv("FACE_MATCH_THRESHOLD", "0.60")
+    os.getenv("FACE_MATCH_THRESHOLD", "0.70")
 )
 DETECTION_INTERVAL = 2
 WINDOW_NAME = "VisionAttend AI - SVM Attendance"
@@ -165,7 +165,7 @@ def classify_detection(detection, frame, recognizer, svm, database):
     # are almost equally plausible.
     identity_margin = best_similarity - second_similarity
     minimum_identity_margin = float(
-        os.getenv("FACE_MATCH_MARGIN", "0.08")
+        os.getenv("FACE_MATCH_MARGIN", "0.12")
     )
     ambiguous_match = (
         len(student_scores) > 1
@@ -292,6 +292,8 @@ def main():
 
     liveness_controllers = {}
     liveness_signals = {}
+    # A predicted identity is not displayed as a name until liveness passes.
+    verified_student_ids = set()
 
     cap = cv2.VideoCapture(0)
     if not cap.isOpened():
@@ -359,6 +361,9 @@ def main():
                 name = match["name"]
 
                 if student_id in session_attendance_cache:
+                    # Attendance from this session was already recorded for this
+                    # enrolled identity. Do not rerun liveness for it.
+                    verified_student_ids.add(student_id)
                     status_lines.append(f"{name}: PRESENT")
                     continue
 
@@ -382,6 +387,7 @@ def main():
                 )
 
                 if live_status == "POSSIBLE PHOTO - NO MOVEMENT DETECTED":
+                    verified_student_ids.discard(student_id)
                     spoof_warnings[student_id] = (
                         current_time.timestamp() + SPOOF_WARNING_SECONDS,
                         name,
@@ -393,12 +399,17 @@ def main():
                     )
                     continue
 
-                status_lines.append(
-                    f"{name}: {live_status} (SVM: "
-                    f"{(match['confidence'] or 0) * 100:.1f}%)"
-                )
+                if live_status == "LIVE":
+                    verified_student_ids.add(student_id)
+                else:
+                    verified_student_ids.discard(student_id)
+                    status_lines.append("UNKNOWN: VERIFYING FACE")
 
                 if live_status == "LIVE":
+                    status_lines.append(
+                        f"{name}: LIVE (SVM: "
+                        f"{(match['confidence'] or 0) * 100:.1f}%)"
+                    )
                     attendance_status = session_manager.get_status_for_time(
                         current_session
                     )
@@ -428,13 +439,16 @@ def main():
             for result in cached_results:
                 x1, y1, x2, y2 = result["bbox"]
                 match = result["match"]
-                if match is not None:
+                if match is not None and match["student_id"] in verified_student_ids:
                     confidence = match["confidence"]
                     confidence_text = (
                         f" {confidence * 100:.1f}%" if confidence is not None else ""
                     )
                     label = f"{match['name']}{confidence_text}"
                     box_color = (0, 255, 0)
+                elif match is not None:
+                    label = "UNKNOWN - VERIFYING"
+                    box_color = (0, 165, 255)
                 else:
                     label = "UNKNOWN"
                     box_color = (0, 0, 255)
