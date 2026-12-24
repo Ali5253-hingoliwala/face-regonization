@@ -136,9 +136,10 @@ class FaceDatabase:
         for doc in self.collection.find():
             student_id = doc["_id"]
 
-            data[student_id] = {
+            data[str(student_id)] = {
                 "name": doc["name"],
-                "embedding": doc["embedding"]
+                "embedding": doc.get("embedding"),
+                "training_embeddings": doc.get("training_embeddings", []) or [],
             }
 
         return data
