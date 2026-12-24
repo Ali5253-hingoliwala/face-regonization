@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 CURRENT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = CURRENT_DIR.parent.parent
@@ -45,6 +47,8 @@ SVM_CONFIDENCE_THRESHOLD = 0.60
 DETECTION_INTERVAL = 2
 WINDOW_NAME = "VisionAttend AI - SVM Attendance"
 SPOOF_WARNING_SECONDS = 3.0
+# Keep the last face box briefly when detection drops a frame (e.g. during a blink).
+FACE_BOX_GRACE_SECONDS = 0.7
 
 
 def session_clock_now():
@@ -284,6 +288,8 @@ def main():
 
     frame_count = 0
     cached_results = []
+    display_cached_results = []
+    display_last_seen = 0.0
     spoof_warnings = {}
     session_finished = False
 
@@ -310,6 +316,11 @@ def main():
                     classify_detection(d, frame, recognizer, svm, database)
                     for d in detections
                 ]
+                # Preserve only the visual overlay briefly; stale boxes are never
+                # passed to liveness checks or attendance marking.
+                if cached_results:
+                    display_cached_results = cached_results
+                    display_last_seen = time.monotonic()
 
             frame_count += 1
             status_lines = []
@@ -395,7 +406,12 @@ def main():
                     del liveness_signals[key]
                     liveness_controllers.pop(key, None)
 
-            for result in cached_results:
+            display_results = (
+                display_cached_results
+                if time.monotonic() - display_last_seen <= FACE_BOX_GRACE_SECONDS
+                else []
+            )
+            for result in display_results:
                 x1, y1, x2, y2 = clamp_bbox(result["bbox"], frame.shape[1], frame.shape[0])
                 match = result["match"]
                 if match is not None:
