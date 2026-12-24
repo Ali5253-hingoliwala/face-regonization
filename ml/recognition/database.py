@@ -131,14 +131,16 @@ class FaceDatabase:
         }
 
     def get_all(self):
+        """Return registered identities with all available enrollment samples."""
         data = {}
 
         for doc in self.collection.find():
-            student_id = doc["_id"]
+            student_id = str(doc["_id"])
 
             data[student_id] = {
                 "name": doc["name"],
-                "embedding": doc["embedding"]
+                "embedding": doc["embedding"],
+                "training_embeddings": doc.get("training_embeddings", []) or [],
             }
 
         return data
