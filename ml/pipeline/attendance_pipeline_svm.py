@@ -63,7 +63,7 @@ SVM_CONFIDENCE_THRESHOLD = float(
 # InsightFace cosine-similarity threshold for open-set identity rejection.
 # Calibrate this value with genuine and unregistered faces before production use.
 FACE_MATCH_THRESHOLD = float(
-    os.getenv("FACE_MATCH_THRESHOLD", "0.45")
+    os.getenv("FACE_MATCH_THRESHOLD", "0.60")
 )
 DETECTION_INTERVAL = 2
 WINDOW_NAME = "VisionAttend AI - SVM Attendance"
@@ -128,9 +128,10 @@ def classify_detection(detection, frame, recognizer, svm, database):
 
     # Stage 2: independently compare the embedding against enrolled samples.
     # The SVM probability alone cannot establish that a face is registered.
-    best_student_id = None
-    best_similarity = -1.0
-
+    # Calculate one best score per enrolled student, then rank identities.
+    # A closed-set SVM always chooses a class, even for an unregistered face,
+    # so its prediction is never accepted without this open-set check.
+    student_scores = []
     for registered_id, registered_person in database.items():
         registered_id = str(registered_id)
         samples = [registered_person.get("embedding")]
@@ -148,19 +149,41 @@ def classify_detection(detection, frame, recognizer, svm, database):
             if similarity > student_best_similarity:
                 student_best_similarity = similarity
 
-        if student_best_similarity > best_similarity:
-            best_similarity = student_best_similarity
-            best_student_id = registered_id
+        if student_best_similarity >= 0:
+            student_scores.append((registered_id, student_best_similarity))
 
-    # Reject if the face is not sufficiently similar to any enrolled sample.
+    student_scores.sort(key=lambda item: item[1], reverse=True)
+    best_student_id, best_similarity = (
+        student_scores[0] if student_scores else (None, -1.0)
+    )
+    second_similarity = (
+        student_scores[1][1] if len(student_scores) > 1 else -1.0
+    )
+
+    # Fail closed: low similarity or an ambiguous match is UNKNOWN.
+    # The margin prevents assigning a name when two enrolled identities
+    # are almost equally plausible.
+    identity_margin = best_similarity - second_similarity
+    minimum_identity_margin = float(
+        os.getenv("FACE_MATCH_MARGIN", "0.08")
+    )
+    ambiguous_match = (
+        len(student_scores) > 1
+        and identity_margin < minimum_identity_margin
+    )
     if (
         best_student_id is None
         or best_similarity < FACE_MATCH_THRESHOLD
+        or ambiguous_match
     ):
         print(
-            f"[UNKNOWN] No enrolled-face match: "
+            f"[UNKNOWN] Open-set rejection: "
+            f"best_id={best_student_id!r}, "
             f"best_similarity={best_similarity:.4f}, "
-            f"threshold={FACE_MATCH_THRESHOLD:.4f}"
+            f"second_similarity={second_similarity:.4f}, "
+            f"margin={identity_margin:.4f}, "
+            f"threshold={FACE_MATCH_THRESHOLD:.4f}, "
+            f"required_margin={minimum_identity_margin:.4f}"
         )
         return {
             "bbox": bbox,
