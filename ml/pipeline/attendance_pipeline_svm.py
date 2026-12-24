@@ -63,11 +63,10 @@ def clamp_bbox(bbox, width, height):
 
 
 def classify_detection(detection, frame, recognizer, svm, database):
-    """Generate an embedding and SVM prediction for one YOLO detection.
+    """Identify a face only when SVM and stored MongoDB embeddings agree.
 
-    The prediction is retained even when below the acceptance threshold so
-    that liveness can still run on an unrecognized face. This is important for
-    rejecting a phone photo instead of simply displaying UNKNOWN.
+    SVM is a closed-set classifier and always favours one enrolled class.
+    Its output is therefore only a candidate, never proof of identity.
     """
     bbox = detection["bbox"]
     x1, y1, x2, y2 = clamp_bbox(bbox, frame.shape[1], frame.shape[0])
@@ -86,13 +85,20 @@ def classify_detection(detection, frame, recognizer, svm, database):
 
     prediction = svm.predict(embedding)
     if prediction is None:
+        print("[UNKNOWN] SVM returned no prediction.")
         return {"bbox": bbox, "match": None, "embedding": embedding}
 
-    confidence = prediction["confidence"]
-    student_id = prediction["student_id"]
-    person = database.get(student_id)
-
-    if person is None or (confidence is not None and confidence < SVM_CONFIDENCE_THRESHOLD):
+    confidence = prediction.get("confidence")
+    svm_student_id = str(prediction.get("student_id", ""))
+    if (
+        not svm_student_id
+        or confidence is None
+        or confidence < SVM_CONFIDENCE_THRESHOLD
+    ):
+        print(
+            f"[UNKNOWN] SVM candidate rejected: id={svm_student_id!r}, "
+            f"confidence={confidence!r}, required={SVM_CONFIDENCE_THRESHOLD:.3f}"
+        )
         return {
             "bbox": bbox,
             "match": None,
@@ -100,16 +106,104 @@ def classify_detection(detection, frame, recognizer, svm, database):
             "svm_prediction": prediction,
         }
 
+    # Independently compare this live embedding with every stored sample in
+    # MongoDB. The SVM candidate is accepted only if the database agrees.
+    student_scores = []
+    for registered_id, person in database.items():
+        registered_id = str(registered_id)
+        samples = []
+        if person.get("embedding") is not None:
+            samples.append(person["embedding"])
+        samples.extend(person.get("training_embeddings", []) or [])
+
+        best_for_student = -1.0
+        for stored_embedding in samples:
+            try:
+                stored = np.asarray(stored_embedding, dtype=np.float32).reshape(-1)
+                live = np.asarray(embedding, dtype=np.float32).reshape(-1)
+                if (
+                    stored.size == 0
+                    or stored.shape != live.shape
+                    or not np.all(np.isfinite(stored))
+                ):
+                    continue
+                score = recognizer.cosine_similarity(live, stored)
+                best_for_student = max(best_for_student, score)
+            except (TypeError, ValueError) as exc:
+                print(
+                    f"[RECOGNITION] Invalid stored embedding for "
+                    f"student {registered_id}: {exc}"
+                )
+
+        if best_for_student >= 0:
+            student_scores.append((registered_id, best_for_student))
+
+    student_scores.sort(key=lambda item: item[1], reverse=True)
+    best_db_id, best_similarity = (
+        student_scores[0] if student_scores else (None, -1.0)
+    )
+    second_similarity = student_scores[1][1] if len(student_scores) > 1 else -1.0
+    similarity_threshold = float(os.getenv("FACE_MATCH_THRESHOLD", "0.50"))
+    margin_threshold = float(os.getenv("FACE_MATCH_MARGIN", "0.05"))
+    margin = best_similarity - second_similarity
+    ambiguous = len(student_scores) > 1 and margin < margin_threshold
+
+    if (
+        best_db_id is None
+        or best_similarity < similarity_threshold
+        or ambiguous
+        or best_db_id != svm_student_id
+    ):
+        print(
+            "[UNKNOWN] Database identity verification failed: "
+            f"svm_id={svm_student_id!r}, db_best_id={best_db_id!r}, "
+            f"best_similarity={best_similarity:.4f}, "
+            f"second_similarity={second_similarity:.4f}, "
+            f"margin={margin:.4f}, "
+            f"required_similarity={similarity_threshold:.4f}, "
+            f"required_margin={margin_threshold:.4f}, "
+            f"identity_agreement={best_db_id == svm_student_id}"
+        )
+        return {
+            "bbox": bbox,
+            "match": None,
+            "embedding": embedding,
+            "svm_prediction": prediction,
+            "database_match": {
+                "student_id": best_db_id,
+                "similarity": best_similarity,
+            },
+        }
+
+    person = database.get(best_db_id)
+    if person is None:
+        print(f"[UNKNOWN] Database candidate {best_db_id!r} is not enrolled.")
+        return {
+            "bbox": bbox,
+            "match": None,
+            "embedding": embedding,
+            "svm_prediction": prediction,
+        }
+
+    print(
+        f"[RECOGNIZED] {person['name']} ({best_db_id}) "
+        f"svm_confidence={confidence:.4f}, "
+        f"db_cosine_similarity={best_similarity:.4f}"
+    )
     return {
         "bbox": bbox,
         "match": {
-            "student_id": student_id,
+            "student_id": best_db_id,
             "name": person["name"],
             "confidence": confidence,
             "embedding": embedding,
         },
         "embedding": embedding,
         "svm_prediction": prediction,
+        "database_match": {
+            "student_id": best_db_id,
+            "similarity": best_similarity,
+        },
     }
 
 
