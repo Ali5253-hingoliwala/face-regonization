@@ -11,6 +11,7 @@ together in a classroom frame.
 
 from __future__ import annotations
 
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -56,7 +57,14 @@ from attendance_manager import AttendanceManager
 from session_manager import SessionManager
 from svm_recognizer import SVMFaceClassifier
 
-SVM_CONFIDENCE_THRESHOLD = 0.70
+SVM_CONFIDENCE_THRESHOLD = float(
+    os.getenv("SVM_CONFIDENCE_THRESHOLD", "0.70")
+)
+# InsightFace cosine-similarity threshold for open-set identity rejection.
+# Calibrate this value with genuine and unregistered faces before production use.
+FACE_MATCH_THRESHOLD = float(
+    os.getenv("FACE_MATCH_THRESHOLD", "0.45")
+)
 DETECTION_INTERVAL = 2
 WINDOW_NAME = "VisionAttend AI - SVM Attendance"
 SPOOF_WARNING_SECONDS = 3.0
@@ -72,7 +80,7 @@ def clamp_bbox(bbox, width, height):
 
 
 def classify_detection(detection, frame, recognizer, svm, database):
-    """Classify exactly one detected face using its own image crop."""
+    """Classify one face and reject identities outside the enrolled set."""
     bbox = detection["bbox"]
     x1, y1, x2, y2 = clamp_bbox(
         bbox, frame.shape[1], frame.shape[0]
@@ -82,39 +90,109 @@ def classify_detection(detection, frame, recognizer, svm, database):
     if face_crop.size == 0:
         return {"bbox": bbox, "match": None}
 
-    # The crop contains one YOLO-detected face, so InsightFace's single-face
-    # embedding path cannot accidentally select another person in the frame.
+    # Extract the embedding from this YOLO face crop only.
     try:
         embedding, _ = recognizer.get_single_face_embedding(face_crop)
-    except Exception:
+    except Exception as exc:
+        print(f"[RECOGNITION] Embedding extraction failed: {exc}")
         embedding = None
 
     if embedding is None:
         return {"bbox": bbox, "match": None}
 
+    # Stage 1: closed-set SVM proposes the most likely enrolled identity.
     prediction = svm.predict(embedding)
     if prediction is None:
         return {"bbox": bbox, "match": None}
 
-    confidence = prediction["confidence"]
-    student_id = prediction["student_id"]
+    confidence = prediction.get("confidence")
+    student_id = str(prediction.get("student_id", ""))
     person = database.get(student_id)
 
-    if person is None or (
-        confidence is not None and confidence < SVM_CONFIDENCE_THRESHOLD
+    # Missing confidence must be rejected too; it is not a successful check.
+    if (
+        not student_id
+        or person is None
+        or confidence is None
+        or confidence < SVM_CONFIDENCE_THRESHOLD
     ):
+        print(
+            f"[UNKNOWN] SVM rejected face: id={student_id!r}, "
+            f"confidence={confidence!r}"
+        )
         return {
             "bbox": bbox,
             "match": None,
             "svm_prediction": prediction,
         }
 
+    # Stage 2: independently compare the embedding against enrolled samples.
+    # The SVM probability alone cannot establish that a face is registered.
+    best_student_id = None
+    best_similarity = -1.0
+
+    for registered_id, registered_person in database.items():
+        registered_id = str(registered_id)
+        samples = [registered_person.get("embedding")]
+        samples.extend(
+            registered_person.get("training_embeddings", []) or []
+        )
+
+        student_best_similarity = -1.0
+        for stored_embedding in samples:
+            if stored_embedding is None:
+                continue
+            similarity = recognizer.cosine_similarity(
+                embedding, stored_embedding
+            )
+            if similarity > student_best_similarity:
+                student_best_similarity = similarity
+
+        if student_best_similarity > best_similarity:
+            best_similarity = student_best_similarity
+            best_student_id = registered_id
+
+    # Reject if the face is not sufficiently similar to any enrolled sample.
+    if (
+        best_student_id is None
+        or best_similarity < FACE_MATCH_THRESHOLD
+    ):
+        print(
+            f"[UNKNOWN] No enrolled-face match: "
+            f"best_similarity={best_similarity:.4f}, "
+            f"threshold={FACE_MATCH_THRESHOLD:.4f}"
+        )
+        return {
+            "bbox": bbox,
+            "match": None,
+            "svm_prediction": prediction,
+        }
+
+    # The independent embedding match and SVM must identify the same student.
+    if best_student_id != student_id:
+        print(
+            f"[UNKNOWN] SVM/embedding identity disagreement: "
+            f"svm_id={student_id}, embedding_id={best_student_id}, "
+            f"similarity={best_similarity:.4f}"
+        )
+        return {
+            "bbox": bbox,
+            "match": None,
+            "svm_prediction": prediction,
+        }
+
+    print(
+        f"[RECOGNIZED] {person['name']}: "
+        f"svm_confidence={confidence:.4f}, "
+        f"cosine_similarity={best_similarity:.4f}"
+    )
     return {
         "bbox": bbox,
         "match": {
             "student_id": student_id,
             "name": person["name"],
             "confidence": confidence,
+            "similarity": best_similarity,
             "embedding": embedding,
         },
     }
